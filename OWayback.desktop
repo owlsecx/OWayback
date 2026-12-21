@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OWayback
+GenericName=Wayback Machine Archive Scanner
+Comment=Wayback CDX archive scanner — pagination, MIME/status filters, interesting files & offline self-test
+Exec=/usr/bin/OWayback
+Icon=/usr/share/icons/Owl.png
+Terminal=false
+Categories=ORecon;
+Keywords=OWayback;wayback;cdx;osint;archive;owlsec;
+StartupNotify=true
