@@ -1,9 +1,12 @@
 
 
 from __future__ import annotations
-from .deps import csv, datetime, defaultdict, filedialog, json, messagebox, platform, queue, scrolledtext, threading, tk, ttk, webbrowser
+from .deps import Counter, datetime, filedialog, messagebox, os, platform, queue, scrolledtext, threading, time, tk, ttk, webbrowser
 from .constants_meta import CATEGORY, DEFAULT_EXCLUDE, DEV, SITE, STATUS_COLORS, TOOL_NAME, VERSION, YEAR
-from .engine import ScanEngine
+from .archive import Archive, clean_date, clean_extensions, clean_target, format_time
+from .compare import DIFF_FORMATS, compare_snapshots, diff_lines
+from .engine import ScanEngine, in_background
+from .export import FORMATS, save_text
 from .ui import BG, BL, BORDER, CY, DM, FONT_BOLD, FONT_MONO, FONT_S, FONT_SMALL, FONT_STAT, GR, MG, OR, RD, SB, SB2, WH, YL
 from .url_helpers import _fmt_num, _ts
 
@@ -11,7 +14,7 @@ from .url_helpers import _fmt_num, _ts
 #  MAIN APPLICATION WINDOW
 # ═══════════════════════════════════════════════════════════════════════════════
 
-class OWaybackApp(tk.Tk):
+class OWaybackApp(tk.Tk if tk else object):
 
     # ── init ───────────────────────────────────────────────────────────────────
 
@@ -21,7 +24,12 @@ class OWaybackApp(tk.Tk):
         self._stop_event    = threading.Event()
         self._result_q: queue.Queue = queue.Queue()
         self._all_urls:  list[dict] = []
-        self._seen_urls: set[str]   = set()
+        self._counts: Counter       = Counter()
+        self._run_id                = 0         # number of the current scan
+        self._running               = False
+        self._shot_job              = 0
+        self._shots: list[dict]     = []
+        self._scanned               = ""
         self._scan_start: datetime  = datetime.now()
         self._scan_thread: threading.Thread | None = None
         self._history: list[str]    = []
@@ -96,7 +104,6 @@ class OWaybackApp(tk.Tk):
 
     def _bind_shortcuts(self):
         self.bind_all("<Control-s>",      lambda _: self._start())
-        self.bind_all("<Control-x>",      lambda _: self._stop())
         self.bind_all("<Control-l>",      lambda _: self._clear())
         self.bind_all("<Control-e>",      lambda _: self._exp_json())
         self.bind_all("<F5>",             lambda _: self._start())
@@ -146,7 +153,7 @@ class OWaybackApp(tk.Tk):
         tk.Label(rf, text=f"{DEV}  ·  {SITE}  ·  {YEAR}",
                  font=FONT_SMALL, fg=DM, bg=SB).pack(anchor="e")
         tk.Label(rf,
-                 text="Ctrl+S  Start   Ctrl+X  Stop   "
+                 text="Ctrl+S  Start   Esc  Stop   "
                       "Ctrl+L  Clear   Ctrl+E  Export JSON",
                  font=FONT_SMALL, fg=BORDER, bg=SB).pack(anchor="e")
 
@@ -177,7 +184,16 @@ class OWaybackApp(tk.Tk):
 
         def _on_mousewheel(event):
             canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-        canvas.bind_all("<MouseWheel>", _on_mousewheel)
+        # only while the pointer is over the sidebar; X11 sends buttons 4 and 5
+        def _wheel(on):
+            for name, step in (("<Button-4>", -1), ("<Button-5>", 1)):
+                if on:
+                    canvas.bind_all(name, lambda _, n=step: canvas.yview_scroll(n, "units"))
+                else:
+                    canvas.unbind_all(name)
+            canvas.bind_all("<MouseWheel>", _on_mousewheel) if on else canvas.unbind_all("<MouseWheel>")
+        sb_frame.bind("<Enter>", lambda _: _wheel(True))
+        sb_frame.bind("<Leave>", lambda _: _wheel(False))
 
         # ── Section helper
         def sec(text, colour=YL):
@@ -284,7 +300,7 @@ class OWaybackApp(tk.Tk):
         sec("EXTENSION FILTER")
         ef = tk.Frame(inner, bg=SB)
         ef.pack(fill="x", padx=12, pady=4)
-        tk.Label(ef, text="Exclude extensions (comma-sep):",
+        tk.Label(ef, text="Exclude extensions (comma-sep, blank = none):",
                  font=FONT_SMALL, fg=DM, bg=SB).pack(anchor="w")
         self._v_filter = tk.StringVar(value=DEFAULT_EXCLUDE)
         tk.Entry(ef, textvariable=self._v_filter,
@@ -311,7 +327,7 @@ class OWaybackApp(tk.Tk):
         self._btn_start.pack(fill="x", pady=2)
 
         self._btn_stop = self._mkbtn(
-            act, "■  STOP  [Ctrl+X]", RD, self._stop)
+            act, "■  STOP  [Esc]", RD, self._stop)
         self._btn_stop.pack(fill="x", pady=2)
         self._btn_stop.config(state="disabled")
 
@@ -376,6 +392,10 @@ class OWaybackApp(tk.Tk):
         nb.add(t3, text="  URL DETAILS  ")
         self._build_tab_details(t3)
 
+        t6 = tk.Frame(nb, bg=BG)
+        nb.add(t6, text="  SNAPSHOTS  ")
+        self._build_tab_snapshots(t6)
+        self._nb, self._tab_snapshots = nb, t6
         t4 = tk.Frame(nb, bg=BG)
         nb.add(t4, text="  LIVE LOG  ")
         self._build_tab_log(t4)
@@ -447,7 +467,7 @@ class OWaybackApp(tk.Tk):
         tk.Label(sf, text="Search:", font=FONT_SMALL,
                  fg=DM, bg=BG).pack(side="left")
         self._v_search = tk.StringVar()
-        self._v_search.trace_add("write", lambda *_: self._apply_search())
+        self._v_search.trace_add("write", lambda *_: self._search_soon())
         tk.Entry(sf, textvariable=self._v_search,
                   font=FONT_S, fg=WH, bg=SB,
                   insertbackground=CY, relief="flat",
@@ -604,12 +624,117 @@ class OWaybackApp(tk.Tk):
         self._btn_open_wb = self._mkbtn(
             parent, "🌐  Open in Wayback Machine", BL,
             self._open_detail_in_wayback)
-        self._btn_open_wb.pack(padx=12, pady=6, anchor="w")
+        self._btn_open_wb.pack(side="left", padx=(12, 6), pady=6, anchor="n")
+        self._mkbtn(parent, "🕓  Snapshots of this page", CY,
+                    self._detail_snapshots).pack(side="left", pady=6, anchor="n")
 
         self._current_detail_url = ""
 
-    # ── TAB: LOG ───────────────────────────────────────────────────────────────
+    # ── TAB: SNAPSHOTS ─────────────────────────────────────────────────────────
+    def _build_tab_snapshots(self, parent):
+        top = tk.Frame(parent, bg=SB, height=30)
+        top.pack(fill="x")
+        top.pack_propagate(False)
+        tk.Label(top, text="┌─ WHEN THE CONTENT OF A PAGE CHANGED",
+                 font=FONT_BOLD, fg=CY, bg=SB, padx=12).pack(side="left", pady=5)
+        bar = tk.Frame(parent, bg=BG)
+        bar.pack(fill="x", padx=8, pady=(4, 2))
+        tk.Label(bar, text="Page:", font=FONT_SMALL, fg=DM, bg=BG).pack(side="left")
+        self._v_page = tk.StringVar()
+        entry = tk.Entry(bar, textvariable=self._v_page, font=FONT_S, fg=WH, bg=SB, insertbackground=CY,
+                         relief="flat", highlightthickness=1, highlightbackground=BORDER, highlightcolor=CY)
+        entry.pack(side="left", padx=6, fill="x", expand=True)
+        entry.bind("<Return>", lambda _: self._list_snapshots())
+        self._mkbtn(bar, "List snapshots", CY, self._list_snapshots).pack(side="left", padx=3)
+        self._mkbtn(bar, "Compare selected two", GR, self._compare_selected).pack(side="left", padx=3)
+        self._mkbtn(bar, "Save comparison", DM, self._save_diff).pack(side="left", padx=3)
+        self._shot_lbl = tk.Label(parent, text="Enter a page and list its snapshots; then select two of them (Ctrl+click).",
+                                  font=FONT_SMALL, fg=DM, bg=BG, anchor="w")
+        self._shot_lbl.pack(fill="x", padx=12, pady=2)
+        frame = tk.Frame(parent, bg=BG)
+        frame.pack(fill="x", padx=8)
+        self._shot_tree = ttk.Treeview(frame, columns=("time", "status", "mime", "size", "digest"),
+                                       show="headings", selectmode="extended", height=9)
+        for col, text, width in (("time", "Time", 170), ("status", "Status", 70), ("mime", "Type", 160),
+                                 ("size", "Size", 90), ("digest", "Fingerprint", 160)):
+            self._shot_tree.heading(col, text=text)
+            self._shot_tree.column(col, width=width, anchor="w")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=self._shot_tree.yview)
+        self._shot_tree.configure(yscrollcommand=scroll.set)
+        self._shot_tree.pack(side="left", fill="x", expand=True)
+        scroll.pack(side="left", fill="y")
+        self._diff_area = scrolledtext.ScrolledText(parent, font=FONT_S, bg=BG, fg=DM, relief="flat",
+                                                    padx=12, pady=6, state="disabled", wrap="word")
+        self._diff_area.pack(fill="both", expand=True, pady=(6, 0))
+        self._diff_area.tag_config("+", foreground=GR)
+        self._diff_area.tag_config("-", foreground=RD)
+        self._diff = None
 
+    def _detail_snapshots(self):
+        if self._current_detail_url:
+            self._v_page.set(self._current_detail_url)
+            self._nb.select(self._tab_snapshots)
+            self._list_snapshots()
+
+    def _shot_status(self, text: str, col: str = DM):
+        self._shot_lbl.config(text=text, fg=col)
+
+    def _list_snapshots(self):
+        try:
+            url = clean_target(self._v_page.get())
+        except ValueError as e:
+            self._shot_status(str(e), RD)
+            return
+        self._shot_job += 1
+        self._shot_tree.delete(*self._shot_tree.get_children())
+        self._shots, self._shot_page = [], url
+        self._shot_status(f"Asking the archive for {url} …", CY)
+        in_background(self._shot_job, self._result_q, "shots", lambda: Archive().snapshots(url))
+
+    def _compare_selected(self):
+        chosen = sorted(self._shot_tree.selection(), key=int)
+        if len(chosen) != 2:
+            self._shot_status("Select exactly two snapshots (Ctrl+click).", OR)
+            return
+        old, new = (self._shots[int(i)]["timestamp"] for i in chosen)
+        url = self._shot_page
+        self._shot_job += 1
+        self._shot_status("Fetching both snapshots …", CY)
+        in_background(self._shot_job, self._result_q, "diff", lambda: compare_snapshots(Archive(), url, old, new))
+
+    def _show_shots(self, shots: list[dict]):
+        self._shots = shots
+        for i, s in enumerate(shots):
+            self._shot_tree.insert("", "end", iid=str(i), values=(
+                self._fmt_ts(s["timestamp"]), s["statuscode"], s["mimetype"], s["length"], s["digest"][:16]))
+        if shots:
+            self._shot_status(f"{len(shots)} snapshot(s) with changed content", GR)
+        else:
+            self._shot_status("The archive has no snapshot of this page.", OR)
+
+    def _show_diff(self, diff: dict):
+        self._diff = diff
+        self._diff_area.config(state="normal")
+        self._diff_area.delete("1.0", "end")
+        for line in diff_lines(diff):
+            self._diff_area.insert("end", line + "\n", line[:1] if line[:2] in ("+ ", "- ") else "")
+        self._diff_area.config(state="disabled")
+        removed, added = (sum(r[0] == k for r in diff["text"]) for k in "-+")
+        self._shot_status(f"{removed} line(s) removed, {added} added, "
+                          f"{len(diff['addresses'])} address(es) changed", GR)
+
+    def _save_diff(self):
+        if not self._diff:
+            self._shot_status("Compare two snapshots first.", OR)
+            return
+        fn = filedialog.asksaveasfilename(
+            defaultextension=".html", filetypes=[("HTML", "*.html"), ("Text", "*.txt"), ("JSON", "*.json")],
+            initialfile=f"owayback_compare_{_ts()}.html")
+        if fn:
+            kind = os.path.splitext(fn)[1].lower()
+            self._write(fn, DIFF_FORMATS.get(kind, DIFF_FORMATS[".txt"])(self._diff))
+
+    # ── TAB: LOG ───────────────────────────────────────────────────────────────
     def _build_tab_log(self, parent):
         top = tk.Frame(parent, bg=SB, height=30)
         top.pack(fill="x")
@@ -643,10 +768,10 @@ class OWaybackApp(tk.Tk):
         f = tk.Frame(canvas, bg=BG)
         canvas.create_window((0, 0), window=f, anchor="nw")
 
-        tk.Label(f, text=r"""
+        tk.Label(f, text=rf"""
   ╔══════════════════════════════════╗
   ║   /\___/\                        ║
-  ║  ( ◉   ◉ )   OWayback v1.0      ║
+  ║  ( ◉   ◉ )   OWayback {VERSION}      ║
   ║  (  =^=  )                       ║
   ║   )     (    owlsec.org          ║
   ║  (_______)                       ║
@@ -670,7 +795,7 @@ class OWaybackApp(tk.Tk):
             ("Platform",  "Linux / Debian-based OS",WH),
             ("Features",
              "Pagination · Date range · Status filter · "
-             "MIME · Dedup · Sort · HTML report · Clipboard",
+             "MIME · Dedup · Sort · Snapshots · Comparison · HTML report",
              DM),
             ("Requires",  "pip install requests",   OR),
         ]
@@ -726,7 +851,7 @@ class OWaybackApp(tk.Tk):
             highlightcolor=colour,
             padx=10, pady=5, command=cmd)
         b.bind("<Enter>", lambda e: b.config(bg=colour, fg=BG))
-        b.bind("<Leave>", lambda e: b.config(bg=BG,     fg=color_of(b)))
+        b.bind("<Leave>", lambda e: b.config(bg=BG, fg=colour))
         return b
 
     def _set_status(self, text: str, col: str = DM):
@@ -752,41 +877,41 @@ class OWaybackApp(tk.Tk):
     # ═══════════════════════════════════════════════════════════════════════════
 
     def _poll_queue(self):
+        deadline = time.monotonic() + 0.04      # keep the window alive
         try:
-            while True:
-                kind, data = self._result_q.get_nowait()
-
+            while time.monotonic() < deadline:
+                run_id, kind, data = self._result_q.get_nowait()
+                if kind.startswith(("shots", "diff")):
+                    if run_id != self._shot_job:
+                        continue
+                    {"shots": self._show_shots, "diff": self._show_diff}.get(
+                        kind, lambda text: self._shot_status(text, RD))(data)
+                    continue
+                if run_id != self._run_id:
+                    continue                    # of a scan that was stopped
                 if kind == "log":
                     msg, col = data
                     self._log_msg(msg, col)
-
                 elif kind == "pages":
-                    total_pages = data
-                    self._total_pages = total_pages
-                    if total_pages > 1:
-                        self._progress.config(mode="determinate",
-                                              maximum=total_pages)
-
+                    self._progress.stop()
+                    self._progress.config(mode="determinate", maximum=100)
                 elif kind == "batch":
-                    for entry in data:
-                        self._add_entry(entry)
-
+                    self._add_batch(data[:1000])
+                    if len(data) > 1000:        # the rest in the next round, before anything else
+                        self._result_q.queue.appendleft((run_id, kind, data[1000:]))
+                        break
                 elif kind == "page_done":
                     page_num, total_pages, raw, filtered = data
-                    pct = (page_num / max(1, total_pages)) * 100
-                    self._progress["value"] = pct
+                    self._progress["value"] = page_num / max(1, total_pages) * 100
                     self._prog_lbl.config(
-                        text=f"Page {page_num}/{total_pages}  "
-                             f"({_fmt_num(filtered)} URLs)")
+                        text=f"Page {page_num}/{total_pages}")
                     self._set_status(
                         f"Fetching page {page_num}/{total_pages}  ·  "
                         f"Raw: {_fmt_num(raw)}  "
                         f"Filtered: {_fmt_num(filtered)}",
                         CY)
-
                 elif kind == "done":
-                    self._on_done(data)
-
+                    self._on_done(*data)
         except queue.Empty:
             pass
         finally:
@@ -797,12 +922,17 @@ class OWaybackApp(tk.Tk):
     # ═══════════════════════════════════════════════════════════════════════════
 
     def _start(self):
-        domain = self._v_domain.get().strip()
-        if not domain:
-            messagebox.showwarning(TOOL_NAME,
-                                   "Enter a target domain.")
+        if self._running:
             return
-
+        try:
+            domain = clean_target(self._v_domain.get())
+            since, until = clean_date(self._v_from.get()), clean_date(self._v_to.get())
+            status = self._v_status.get().strip()
+            if status and not status.isdigit():
+                raise ValueError(f"not a status code: {status}")
+        except ValueError as e:
+            messagebox.showwarning(TOOL_NAME, str(e))
+            return
         # Add to history
         if domain not in self._history:
             self._history.insert(0, domain)
@@ -811,7 +941,6 @@ class OWaybackApp(tk.Tk):
 
         # Reset UI
         self._clear(silent=True)
-        self._stop_event.clear()
         self._btn_start.config(state="disabled")
         self._btn_stop.config(state="normal")
         self._progress.config(mode="indeterminate")
@@ -822,39 +951,33 @@ class OWaybackApp(tk.Tk):
         self._log_msg(
             f"[+] Scan started  ·  domain={domain}  "
             f"subdomains={self._v_subdomains.get()}  "
-            f"from={self._v_from.get() or 'any'}  "
-            f"to={self._v_to.get() or 'any'}  "
-            f"status={self._v_status.get() or 'any'}", GR)
+            f"from={since or 'any'}  to={until or 'any'}  status={status or 'any'}", GR)
         self._scan_start = datetime.now()
 
-        excl = [e.strip().lower()
-                for e in self._v_filter.get().split(",")
-                if e.strip()]
-
-        engine = ScanEngine(
-            domain        = domain,
-            subdomains    = self._v_subdomains.get(),
-            exclude_exts  = excl,
-            date_from     = self._v_from.get(),
-            date_to       = self._v_to.get(),
-            filter_status = self._v_status.get(),
-            stop_event    = self._stop_event,
-            result_q      = self._result_q,
-        )
-        self._scan_thread = threading.Thread(
-            target=engine.run, daemon=True)
+        self._scanned    = domain
+        self._running    = True
+        self._run_id    += 1
+        self._stop_event = threading.Event()
+        engine = ScanEngine(self._run_id, domain, {
+            "subdomains": self._v_subdomains.get(), "date_from": since, "date_to": until, "status": status,
+            "exclude": clean_extensions(self._v_filter.get())}, self._stop_event, self._result_q)
+        self._scan_thread = threading.Thread(target=engine.run, daemon=True)
         self._scan_thread.start()
 
     def _stop(self):
+        if not self._running:
+            return
         self._stop_event.set()
-        self._progress.stop()
-        self._set_status("Stopping…", OR)
         self._log_msg("[!] Stop requested.", OR)
-        self._btn_stop.config(state="disabled")
+        # a request may still take a minute; nothing of it is used any more
+        self._run_id += 1
+        self._on_done(len(self._all_urls), 0)
 
     def _clear(self, silent: bool = False):
+        if self._running and not silent:
+            self._stop()
         self._all_urls.clear()
-        self._seen_urls.clear()
+        self._counts.clear()
 
         self._url_area.config(state="normal")
         self._url_area.delete("1.0", "end")
@@ -876,64 +999,41 @@ class OWaybackApp(tk.Tk):
             self._log_msg("[*] Cleared.", DM)
 
     # ═══════════════════════════════════════════════════════════════════════════
-    #  ADD ENTRY  (called from queue consumer on main thread)
+    #  ADD ENTRIES  (called from queue consumer on main thread)
     # ═══════════════════════════════════════════════════════════════════════════
-
-    def _add_entry(self, entry: dict):
-        url = entry["url"]
-        if url in self._seen_urls:
-            return
-        self._seen_urls.add(url)
-        self._all_urls.append(entry)
-
-        # URL area
-        tag = entry["category"].lower() if entry["category"] else "normal"
-        self._url_area.config(state="normal")
-        self._url_area.insert("end", url + "\n", tag)
+    def _add_batch(self, entries: list[dict]):
+        self._all_urls += entries
+        self._counts.update(e["category"] or "normal" for e in entries)
+        self._insert_urls([e for e in entries if self._matches(e)])
         self._url_area.see("end")
-        self._url_area.config(state="disabled")
-
-        # Interesting tree
-        if entry["category"] and self._v_highlight.get():
-            ts_fmt = self._fmt_ts(entry.get("timestamp", "-"))
-            self._int_tree.insert(
-                "", "end",
-                values=(
-                    entry["category"],
-                    url,
-                    entry["ext"],
-                    entry.get("status", "-"),
-                    entry.get("mime", "-"),
-                    ts_fmt,
-                ),
-                tags=(entry["category"],))
-
-        # Live count + stats
-        n = len(self._all_urls)
-        self._url_count_lbl.config(text=f"{_fmt_num(n)} URLs")
+        if self._v_highlight.get():
+            for e in entries:
+                if e["category"]:
+                    self._int_tree.insert("", "end", tags=(e["category"],), values=(
+                        e["category"], e["url"], e["ext"], e["status"], e["mime"], self._fmt_ts(e["timestamp"])))
+        self._url_count_lbl.config(text=f"{_fmt_num(len(self._all_urls))} URLs")
         self._refresh_stats()
 
+    def _insert_urls(self, entries: list[dict]):
+        """One call for all lines: a hundred thousand of them take seconds, not hours."""
+        parts: list[str] = []
+        for e in entries:
+            parts += (e["url"] + "\n", (e["category"] or "normal").lower())
+        self._url_area.config(state="normal")
+        for i in range(0, len(parts), 2000):
+            self._url_area.insert("end", *parts[i:i + 2000])
+        self._url_area.config(state="disabled")
+
     def _refresh_stats(self):
-        counts: dict[str, int] = defaultdict(int)
-        for e in self._all_urls:
-            cat = e.get("category", "") or "normal"
-            counts[cat] += 1
+        self._stat["total"].config(text=_fmt_num(len(self._all_urls)))
+        for key, kind in (("sensitive", "Sensitive"), ("code", "Code"), ("docs", "Docs"),
+                          ("api", "API"), ("media", "Media")):
+            self._stat[key].config(text=_fmt_num(self._counts[kind]))
 
-        self._stat["total"].config(
-            text=_fmt_num(len(self._all_urls)))
-        self._stat["sensitive"].config(
-            text=_fmt_num(counts.get("Sensitive", 0)))
-        self._stat["code"].config(
-            text=_fmt_num(counts.get("Code", 0)))
-        self._stat["docs"].config(
-            text=_fmt_num(counts.get("Docs", 0)))
-        self._stat["api"].config(
-            text=_fmt_num(counts.get("API", 0)))
-        self._stat["media"].config(
-            text=_fmt_num(counts.get("Media", 0)))
-
-    def _on_done(self, total: int):
+    def _on_done(self, total: int, errors: int):
+        self._running = False
         self._progress.stop()
+        self._progress.config(mode="determinate", maximum=100)
         self._progress["value"] = 100
         self._btn_start.config(state="normal")
         self._btn_stop.config(state="disabled")
@@ -941,39 +1041,39 @@ class OWaybackApp(tk.Tk):
                    self._scan_start).total_seconds()
         self._stat["elapsed"].config(text=f"{elapsed:.1f}s")
         stopped = self._stop_event.is_set()
-        msg = (f"{'Stopped' if stopped else 'Done'}  ·  "
+        word    = "Stopped" if stopped else "Incomplete" if errors else "Done"
+        if errors:
+            self._log_msg(f"[!] {errors} request(s) failed: the list is not complete.", RD)
+        msg = (f"{word}  ·  "
                f"{_fmt_num(total)} URLs  ·  {elapsed:.1f}s")
-        self._set_status(msg, OR if stopped else GR)
+        self._set_status(msg, RD if errors else OR if stopped else GR)
         self._log_msg(
-            f"[+] Scan {'stopped' if stopped else 'complete'}  "
+            f"[+] Scan {word.lower()}  "
             f"·  {_fmt_num(total)} URLs  ·  {elapsed:.1f}s", GR)
         self._prog_lbl.config(
-            text=f"{'Stopped' if stopped else 'Done'}  "
+            text=f"{word}  "
                  f"·  {_fmt_num(total)} URLs")
 
     # ═══════════════════════════════════════════════════════════════════════════
     #  SEARCH / FILTER
     # ═══════════════════════════════════════════════════════════════════════════
 
-    def _apply_search(self):
-        q   = self._v_search.get().strip().lower()
-        cat = self._v_cat_filter.get()
+    def _search_soon(self):
+        """After the last key, not after every one."""
+        if getattr(self, "_search_job", None):
+            self.after_cancel(self._search_job)
+        self._search_job = self.after(250, self._apply_search)
 
+    def _matches(self, entry: dict) -> bool:
+        text = self._v_search.get().strip().lower()
+        kind = self._v_cat_filter.get()
+        return text in entry["url"].lower() and kind in ("All", entry["category"] or "normal")
+
+    def _apply_search(self):
+        self._search_job = None
         self._url_area.config(state="normal")
         self._url_area.delete("1.0", "end")
-
-        for entry in self._all_urls:
-            url  = entry["url"]
-            etag = entry["category"].lower() if entry["category"] else "normal"
-
-            if q and q not in url.lower():
-                continue
-            if cat != "All" and etag != cat.lower():
-                continue
-
-            self._url_area.insert("end", url + "\n", etag)
-
-        self._url_area.config(state="disabled")
+        self._insert_urls([e for e in self._all_urls if self._matches(e)])
 
     # ═══════════════════════════════════════════════════════════════════════════
     #  TREE SORT
@@ -1102,14 +1202,7 @@ class OWaybackApp(tk.Tk):
 
     @staticmethod
     def _fmt_ts(raw: str) -> str:
-        """YYYYMMDDHHMMSS → YYYY-MM-DD HH:MM:SS"""
-        try:
-            if raw and len(raw) >= 14:
-                return (f"{raw[:4]}-{raw[4:6]}-{raw[6:8]} "
-                        f"{raw[8:10]}:{raw[10:12]}:{raw[12:14]}")
-            return raw or "-"
-        except Exception:
-            return raw or "-"
+        return format_time(raw)
 
     # ═══════════════════════════════════════════════════════════════════════════
     #  EXPORTS
@@ -1121,210 +1214,35 @@ class OWaybackApp(tk.Tk):
             return True
         return False
 
-    def _exp_txt(self):
+    def _write(self, fn: str, text: str):
+        try:
+            save_text(fn, text)
+        except OSError as e:
+            messagebox.showerror(TOOL_NAME, f"Not saved: {e}")
+            return
+        self._set_status(f"Saved → {fn}", GR)
+        self._log_msg(f"[+] Exported: {fn}", GR)
+
+    def _export(self, kind: str, name: str):
         if self._no_results(): return
         fn = filedialog.asksaveasfilename(
-            defaultextension=".txt",
-            filetypes=[("Text", "*.txt")],
-            initialfile=f"owayback_{_ts()}.txt")
-        if not fn: return
-        with open(fn, "w", encoding="utf-8") as f:
-            f.write(
-                f"{TOOL_NAME} {VERSION}  ·  {DEV}  ·  {SITE}\n"
-                f"Domain  : {self._v_domain.get()}\n"
-                f"Date    : {datetime.now().isoformat()[:19]}\n"
-                f"Total   : {_fmt_num(len(self._all_urls))}\n"
-                + "=" * 72 + "\n\n")
-            for e in sorted(self._all_urls,
-                             key=lambda x: x["url"]):
-                f.write(e["url"] + "\n")
-        self._set_status(f"TXT → {fn}", GR)
-        self._log_msg(f"[+] Exported TXT: {fn}", GR)
+            defaultextension=kind,
+            filetypes=[(name, f"*{kind}")],
+            initialfile=f"owayback_{_ts()}{kind}")
+        if fn:
+            self._write(fn, FORMATS[kind](self._scanned, self._all_urls))
+
+    def _exp_txt(self):
+        self._export(".txt", "Text")
 
     def _exp_csv(self):
-        if self._no_results(): return
-        fn = filedialog.asksaveasfilename(
-            defaultextension=".csv",
-            filetypes=[("CSV", "*.csv")],
-            initialfile=f"owayback_{_ts()}.csv")
-        if not fn: return
-        with open(fn, "w", newline="", encoding="utf-8") as f:
-            w = csv.writer(f)
-            w.writerow(["url", "extension", "category",
-                         "status", "mime", "timestamp"])
-            for e in sorted(self._all_urls,
-                             key=lambda x: x["url"]):
-                w.writerow([
-                    e["url"],
-                    e.get("ext",      ""),
-                    e.get("category", "normal"),
-                    e.get("status",   ""),
-                    e.get("mime",     ""),
-                    self._fmt_ts(e.get("timestamp", "")),
-                ])
-        self._set_status(f"CSV → {fn}", GR)
-        self._log_msg(f"[+] Exported CSV: {fn}", GR)
+        self._export(".csv", "CSV")
 
     def _exp_json(self):
-        if self._no_results(): return
-        fn = filedialog.asksaveasfilename(
-            defaultextension=".json",
-            filetypes=[("JSON", "*.json")],
-            initialfile=f"owayback_{_ts()}.json")
-        if not fn: return
-        payload = {
-            "tool":     TOOL_NAME,
-            "version":  VERSION,
-            "dev":      DEV,
-            "site":     SITE,
-            "exported": datetime.now().isoformat(),
-            "domain":   self._v_domain.get(),
-            "total":    len(self._all_urls),
-            "urls": [
-                {
-                    "url":       e["url"],
-                    "extension": e.get("ext",      ""),
-                    "category":  e.get("category", "normal"),
-                    "status":    e.get("status",   ""),
-                    "mime":      e.get("mime",      ""),
-                    "timestamp": self._fmt_ts(
-                                     e.get("timestamp", "")),
-                }
-                for e in sorted(self._all_urls,
-                                 key=lambda x: x["url"])
-            ],
-        }
-        with open(fn, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False)
-        self._set_status(f"JSON → {fn}", GR)
-        self._log_msg(f"[+] Exported JSON: {fn}", GR)
+        self._export(".json", "JSON")
 
     def _exp_html(self):
-        if self._no_results(): return
-        fn = filedialog.asksaveasfilename(
-            defaultextension=".html",
-            filetypes=[("HTML", "*.html")],
-            initialfile=f"owayback_{_ts()}.html")
-        if not fn: return
-
-        cat_colors = {
-            "Sensitive": "#f85149",
-            "Code":      "#c678dd",
-            "Docs":      "#e3b341",
-            "API":       "#39c5cf",
-            "Media":     "#58a6ff",
-            "normal":    "#8b949e",
-        }
-
-        rows_html = ""
-        for e in sorted(self._all_urls, key=lambda x: x["url"]):
-            cat = e.get("category", "") or "normal"
-            col = cat_colors.get(cat, "#8b949e")
-            url = e["url"]
-            ext = e.get("ext",    "") or "-"
-            sts = e.get("status", "") or "-"
-            mim = e.get("mime",   "") or "-"
-            tts = self._fmt_ts(e.get("timestamp", "")) or "-"
-            wb  = f"https://web.archive.org/web/*/{url}"
-            rows_html += (
-                f'<tr>'
-                f'<td style="color:{col}">{cat}</td>'
-                f'<td><a href="{url}" target="_blank" '
-                f'style="color:{col}">{url}</a></td>'
-                f'<td style="color:{col}">{ext}</td>'
-                f'<td>{sts}</td><td>{mim}</td><td>{tts}</td>'
-                f'<td><a href="{wb}" target="_blank" '
-                f'style="color:#58a6ff">Wayback</a></td>'
-                f'</tr>\n'
-            )
-
-        html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<title>{TOOL_NAME} {VERSION} — {self._v_domain.get()}</title>
-<style>
-  body  {{ background:#0d1117; color:#e6edf3;
-           font-family:Consolas,monospace; font-size:13px; margin:0; }}
-  header{{ background:#161b22; padding:18px 24px;
-           border-bottom:1px solid #30363d; }}
-  h1    {{ color:#39c5cf; margin:0; font-size:22px; }}
-  .meta {{ color:#8b949e; font-size:11px; margin-top:6px; }}
-  .stats{{ display:flex; gap:12px; padding:12px 24px;
-           background:#161b22; border-bottom:1px solid #30363d; }}
-  .card {{ background:#1c2128; border:1px solid #30363d;
-           border-radius:6px; padding:8px 16px; text-align:center; }}
-  .card .n{{ font-size:20px; font-weight:bold; }}
-  .card .l{{ font-size:10px; color:#8b949e; }}
-  table {{ border-collapse:collapse; width:100%;
-           margin:0; font-size:12px; }}
-  th    {{ background:#1c2128; color:#e3b341; text-align:left;
-           padding:8px 12px; border-bottom:1px solid #30363d;
-           position:sticky; top:0; }}
-  td    {{ padding:5px 12px; border-bottom:1px solid #1c2128;
-           word-break:break-all; color:#8b949e; }}
-  tr:hover td {{ background:#1c2128; }}
-  a     {{ text-decoration:none; }}
-  a:hover{{ text-decoration:underline; }}
-  .wrap {{ overflow-x:auto; }}
-</style>
-</head>
-<body>
-<header>
-  <h1>🦉 {TOOL_NAME} {VERSION}</h1>
-  <div class="meta">
-    Domain: <strong>{self._v_domain.get()}</strong>  ·
-    Total: <strong>{_fmt_num(len(self._all_urls))}</strong>  ·
-    Generated: {datetime.now().isoformat()[:19]}  ·
-    {DEV}  ·  {SITE}
-  </div>
-</header>
-<div class="stats">
-"""
-        # Stat cards
-        counts: dict[str, int] = defaultdict(int)
-        for e in self._all_urls:
-            counts[e.get("category","") or "normal"] += 1
-
-        for label, key, col in [
-            ("TOTAL",     None,        "#e6edf3"),
-            ("SENSITIVE", "Sensitive", "#f85149"),
-            ("CODE",      "Code",      "#c678dd"),
-            ("DOCS",      "Docs",      "#e3b341"),
-            ("API",       "API",       "#39c5cf"),
-            ("MEDIA",     "Media",     "#58a6ff"),
-        ]:
-            n = len(self._all_urls) if key is None \
-                else counts.get(key, 0)
-            html += (
-                f'<div class="card">'
-                f'<div class="n" style="color:{col}">'
-                f'{_fmt_num(n)}</div>'
-                f'<div class="l">{label}</div></div>\n'
-            )
-
-        html += f"""</div>
-<div class="wrap">
-<table>
-<thead>
-<tr>
-  <th>Category</th><th>URL</th><th>Ext</th>
-  <th>Status</th><th>MIME</th><th>First Seen</th>
-  <th>Wayback</th>
-</tr>
-</thead>
-<tbody>
-{rows_html}
-</tbody>
-</table>
-</div>
-</body>
-</html>
-"""
-        with open(fn, "w", encoding="utf-8") as f:
-            f.write(html)
-        self._set_status(f"HTML → {fn}", GR)
-        self._log_msg(f"[+] Exported HTML: {fn}", GR)
+        self._export(".html", "HTML")
 
     # ═══════════════════════════════════════════════════════════════════════════
     #  EXIT
@@ -1333,15 +1251,3 @@ class OWaybackApp(tk.Tk):
     def _safe_exit(self):
         self._stop_event.set()
         self.after(100, self.destroy)
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-#  MONKEY-PATCH: colour_of helper
-# ═══════════════════════════════════════════════════════════════════════════════
-
-def color_of(btn: tk.Button) -> str:
-    """Return the foreground colour stored in the button's fg config."""
-    try:
-        return str(btn.cget("fg"))
-    except Exception:
-        return WH

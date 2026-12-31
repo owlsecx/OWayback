@@ -1,74 +1,35 @@
-
-
-#!/usr/bin/env python3
-# ═══════════════════════════════════════════════════════════════════════════════
-#
-#   ██████╗ ██╗    ██╗ █████╗ ██╗   ██╗██████╗  █████╗  ██████╗██╗  ██╗
-#  ██╔═══██╗██║    ██║██╔══██╗╚██╗ ██╔╝██╔══██╗██╔══██╗██╔════╝██║ ██╔╝
-#  ██║   ██║██║ █╗ ██║███████║ ╚████╔╝ ██████╔╝███████║██║     █████╔╝
-#  ██║   ██║██║███╗██║██╔══██║  ╚██╔╝  ██╔══██╗██╔══██║██║     ██╔═██╗
-#  ╚██████╔╝╚███╔███╔╝██║  ██║   ██║   ██████╔╝██║  ██║╚██████╗██║  ██╗
-#   ╚═════╝  ╚══╝╚══╝ ╚═╝  ╚═╝   ╚═╝   ╚═════╝ ╚═╝  ╚═╝ ╚═════╝╚═╝  ╚═╝
-#
-# ─── Tool      : OWayback — Wayback Machine Archive Scanner            ────────
-# ─── Suite     : ORecon  ·  Part of OwlSec Reconnaissance Framework    ────────
-# ─── Developer : khaled.s.haddad                                        ────────
-# ─── Website   : owlsec.org                                             ────────
-# ─── Version   : v1.0  (Professional Edition)                           ────────
-# ─── Platform  : Linux / Debian-based OS                                ────────
-# ─── Year      : 2026                                                   ────────
-# ═══════════════════════════════════════════════════════════════════════════════
-#
-#  FEATURES:
-#   ► CDX API multi-page pagination  (handles 100k+ results)
-#   ► HTTPS support  ·  retry logic  ·  timeout control
-#   ► Deduplication via URL normalisation
-#   ► Date-range filtering  (from / to)
-#   ► Status-code filtering  (e.g. 200, 301, 404)
-#   ► MIME-type column  (text/html, application/json …)
-#   ► Timestamp of first/last snapshot
-#   ► Copy-to-clipboard on double-click
-#   ► Column sorting in Interesting-Files tree
-#   ► Export to TXT · CSV · JSON · HTML report
-#   ► Dark cybersec UI with animated progress & live counters
-#   ► Keyboard shortcuts  (Ctrl+S start, Ctrl+X stop, Ctrl+C clear)
-#   ► Right-click context menu on URL list
-#   ► Session history (last 10 scanned domains)
-#
-#  REQUIRES:
-#   pip install requests
-#
-#  ⚠  AUTHORISED SECURITY TESTING USE ONLY
-#
-# ═══════════════════════════════════════════════════════════════════════════════
-
 from __future__ import annotations
 
+import argparse
+import atexit
 import csv
+import difflib
+import html
+import io
 import json
-import math
 import os
 import platform
 import queue
+import re
+import signal
+import sys
 import threading
 import time
 import webbrowser
-from collections import defaultdict
+from collections import Counter
 from datetime import datetime
-from typing import Any
-from urllib.parse import urlparse, urlencode
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any, Iterator
+from urllib.parse import quote, urljoin, urlparse, urlsplit
 
-import tkinter as tk
-from tkinter import ttk, scrolledtext, messagebox, filedialog
 
 try:
-    import requests
-    from requests.adapters import HTTPAdapter
-    from urllib3.util.retry import Retry
-except ImportError:
-    import subprocess, sys
-    subprocess.check_call([sys.executable, "-m", "pip", "install",
-                           "requests", "--quiet"])
-    import requests
-    from requests.adapters import HTTPAdapter
-    from urllib3.util.retry import Retry
+    import tkinter as tk
+    from tkinter import ttk, scrolledtext, messagebox, filedialog
+except ImportError:                 # the terminal commands work without it
+    tk = ttk = scrolledtext = messagebox = filedialog = None
+
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry

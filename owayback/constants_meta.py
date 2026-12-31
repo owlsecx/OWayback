@@ -7,14 +7,14 @@ from __future__ import annotations
 # ═══════════════════════════════════════════════════════════════════════════════
 
 TOOL_NAME = "OWayback"
-VERSION   = "v1.0"
+VERSION   = "2.0.0"
 DEV       = "khaled.s.haddad"
 SITE      = "owlsec.org"
 YEAR      = "2026"
 CATEGORY  = "ORecon"
 
 CDX_API        = "https://web.archive.org/cdx/search/cdx"
-CDX_PAGE_SIZE  = 50_000          # rows per CDX page
+ARCHIVE        = "https://web.archive.org/web"
 MAX_RETRIES    = 3
 REQUEST_TIMEOUT= 90              # seconds per request
 

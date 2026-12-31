@@ -13,7 +13,7 @@ def _get_ext(url: str) -> str:
         path = urlparse(url).path
         ext  = os.path.splitext(path)[1].lower()
         return ext if len(ext) <= 10 else ""
-    except Exception:
+    except ValueError:
         return ""
 
 
@@ -24,9 +24,8 @@ def _categorize(url: str) -> str:
             return cat
     # Dotfiles / basename match — os.path.splitext(".env") yields no ext
     try:
-        from urllib.parse import urlparse
         base = os.path.basename(urlparse(url).path).lower()
-    except Exception:
+    except ValueError:
         base = ""
     if base:
         for cat, exts in INTERESTING_EXTS.items():
